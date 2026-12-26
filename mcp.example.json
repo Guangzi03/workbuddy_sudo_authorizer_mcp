@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "sudo-authorizer": {
+      "command": "python3",
+      "args": ["/absolute/path/to/sudo-authorizer/server.py"],
+      "env": {
+        "SUDO_AUTHORIZER_STATE_DIR": "~/.local/state/sudo-authorizer"
+      }
+    }
+  }
+}
