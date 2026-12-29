@@ -1,41 +1,37 @@
 # sudo-authorizer
 
-WorkBuddy 的 sudo 授权辅助 MCP 插件：把「要不要提权」从命令执行中拆出来，变成一次可见、与命令绑定、可追溯的用户授权决策。
+WorkBuddy 的 sudo 提权执行网关 MCP 插件：**桌面确认、密码输入、特权执行、审计记录全部收进一次原子 MCP 调用**，让「授权」和「执行」无法脱节。
 
-插件**只做授权决策、命令绑定与审计**，不直接执行命令、不保存密码、不修改系统 sudo 配置；真正的提权仍由 WorkBuddy 自身的授权通道完成。
+插件通过 `sudo -S` 在自身进程内直接执行已确认的命令，密码仅存在于内存中，不落盘、不写入日志、不修改系统 sudo 配置。模型只需一次 `sudo_exec` 调用即可得到执行结果，没有机会「拿到授权却绕过令牌去跑别的命令」。
 
-## 为什么需要它
+## 设计动机
 
-在受限沙箱环境中（例如 WorkBuddy 的 Bash 工具），进程可能带有 `NoNewPrivs=1`，且 `/etc/sudo.conf` 的属主不是 root。此时在沙箱内运行 `sudo` 会被内核直接拒绝，与密码是否正确无关：
+早期版本把流程拆成「`sudo_request` 授权发令牌」和「模型自行执行命令」两步，存在两个致命问题：
+
+1. 沙箱内 `sudo -n` 要密码、`run0` 因 polkit 无 agent 超时，用户点「允许」后**并没有真正获得提权能力**；
+2. 令牌只是文本建议，模型可以跳过校验、直接用 `zenity --password | sudo -S` 完成安装——MCP 服务退化成一次「走过场」的确认。
+
+现在改为执行网关架构：
 
 ```
-sudo: /etc/sudo.conf is owned by uid 65534, should be 0
-sudo: The "no new privileges" flag is set, which prevents sudo from running as root.
+sudo_exec(command, reason)
+  ├─ 1. 风险分级（高 / 中 / 低）
+  ├─ 2. zenity 确认弹窗（拒绝 / 超时 → 中止）
+  ├─ 3. 检查 sudo 凭证缓存；无缓存则 zenity 密码框取密码（仅内存）
+  ├─ 4. sudo -S / sudo -n 执行命令，捕获 stdout / stderr / 退出码
+  └─ 5. 写审计日志（绝不记录密码），返回结果给模型
 ```
 
-这个插件把流程拆成三层：
-
-1. **受限沙箱**：`sudo` 无法提权，只能发起授权请求。
-2. **用户态 MCP 插件**（本插件，无需 root）：风险分级 → 桌面弹窗确认 → 签发与命令绑定的短期令牌 → 写审计日志。
-3. **提权通道**：由 WorkBuddy 使用 `dangerouslyDisableSandbox: true` 执行，或在 Arch Linux 上用 `run0 --pty` 交互式提权。
-
-通信基于标准 MCP（stdio + JSON-RPC 2.0），通过 `~/.workbuddy/mcp.json` 接入，不侵入 WorkBuddy 内部。
-
-## 功能特性
-
-- **风险分级**：正则匹配高危（如 `rm -rf /`、`mkfs`、`dd`、`curl | bash`）、中危（包管理、系统服务、写 `/etc`）与低危命令，弹窗中显式提示。
-- **桌面一键授权**：`zenity` 弹窗展示完整命令、原因、风险等级与授权时效；支持「允许 / 拒绝 / 超时自动拒绝」。
-- **命令绑定令牌**：令牌与命令的 SHA-256 摘要绑定，并有有效期（默认 300 秒，可设会话授权最长 30 分钟），防止授权被挪用到其他命令。
-- **审计日志**：`allow / deny / timeout / revoke` 事件写入 JSONL，权限 0600，`flock` 加锁 + 原子替换。
-- **环境诊断**：一键检测 `no-new-privs`、`/etc/sudo.conf` 属主、免密状态与弹窗可用性。
+确认、取密码、执行位于同一进程、同一次调用内；授权即执行，不再有可被绕过的独立令牌。
 
 ## 依赖
 
 - Python 3.10+（仅用标准库，无需 pip 安装）
+- `sudo`（且当前用户被 sudoers 允许）
 - Linux 桌面环境：`zenity` + `DISPLAY`（或 `WAYLAND_DISPLAY`）
 - WorkBuddy（支持自定义 MCP Server）
 
-> 无图形桌面时弹窗会返回 `error`，不会静默放行。
+> 无图形桌面、或 `NoNewPrivs=1` / `/etc/sudo.conf` 属主非 root 时，`sudo_exec` 会如实报错并中止，不会伪造授权或成功。可用 `sudo_diagnose` 预检。
 
 ## 安装与配置
 
@@ -72,41 +68,44 @@ sudo: The "no new privileges" flag is set, which prevents sudo from running as r
 
 | 变量 | 说明 | 默认值 |
 |---|---|---|
-| `SUDO_AUTHORIZER_STATE_DIR` | 状态与审计日志目录 | `~/.local/state/sudo-authorizer` |
+| `SUDO_AUTHORIZER_STATE_DIR` | 审计日志目录 | `~/.local/state/sudo-authorizer` |
 
-状态与审计文件（`state.json`、`audit.jsonl`）均在此目录下，权限 0600，不会污染仓库目录。
+审计文件 `audit.jsonl` 位于此目录，权限 0600，不会污染仓库目录。
 
 ## 工具清单
 
 | 工具 | 作用 |
 |---|---|
-| `sudo_diagnose` | 诊断 sudo / 沙箱限制与弹窗可用性，给出提权通道建议 |
-| `sudo_request` | 风险分级 + 桌面弹窗授权，返回与命令绑定的短期令牌及执行指引 |
-| `sudo_token_check` | 执行前校验令牌有效且命令完全匹配 |
-| `sudo_session_status` | 查看当前有效授权及剩余时间 |
-| `sudo_revoke` | 撤销指定或全部令牌 |
-| `sudo_audit` | 查看授权审计日志 |
+| `sudo_diagnose` | 诊断 sudo / 沙箱限制、凭证缓存与弹窗可用性，判断 `sudo_exec` 是否可用 |
+| `sudo_exec` | **核心入口**：原子完成「确认 → 取密码 → 执行 → 审计」，返回 stdout/stderr/退出码 |
+| `sudo_session_status` | 查看 sudo 凭证缓存是否有效 |
+| `sudo_revoke` | 执行 `sudo -k` 清除凭证缓存，下一次 `sudo_exec` 需重新确认与输密码 |
+| `sudo_audit` | 查看审计日志（含确认、拒绝、超时、密码取消、执行结果、退出码、撤销） |
+| `sudo_token_check` | 已废弃，保留仅为兼容旧调用 |
 
 ### 典型使用流程
 
-1. WorkBuddy 需要执行 sudo 命令时，先调用 `sudo_diagnose` 确认环境。
-2. 对具体命令调用 `sudo_request`，用户在弹窗中确认。
-3. 授权通过后，用 `sudo_token_check` 校验令牌与待执行命令匹配。
-4. 由 WorkBuddy 使用 `dangerouslyDisableSandbox: true` 执行提权命令（Arch 上也可 `run0 --pty`）。
-5. 任务结束可调用 `sudo_revoke` 收权；`sudo_audit` 可追溯历史授权。
+1. WorkBuddy 需要执行 sudo 命令时，调用 `sudo_exec`，传入 `command` 和 `reason`。
+2. 用户在桌面弹窗确认命令与风险；若凭证缓存无效，再输入 sudo 密码。
+3. 插件直接执行命令，把 stdout / stderr / 退出码返回给 WorkBuddy。
+4. 任务结束可调用 `sudo_revoke` 清除 sudo 凭证缓存；`sudo_audit` 可追溯历史执行。
+
+`sudo_exec` 参数：`force_password`（忽略缓存强制输密码）、`confirm_timeout`（弹窗等待秒数，默认 120）、`exec_timeout`（执行超时秒数，默认 300，超时强杀进程组）。
 
 ## 安全设计
 
-- **权限分离**：插件运行在普通用户态，不提权、不存密码、不改 `/etc/sudoers`。
-- **人在回路**：所有授权都经过可见的桌面弹窗，拒绝或超时即中止。
-- **令牌绑定**：令牌与命令哈希绑定，过期自动清理（`sudo_token_check` / `sudo_session_status` / `sudo_revoke` 时裁剪）。
-- **可追溯**：审计日志以 0600 权限追加，含时间、事件类型、命令、风险等级与原因。
+- **授权即执行**：确认、密码、执行在同一进程内完成，消除「授权与执行分离」带来的绕过面。
+- **密码不落盘**：密码只经内存管道传给 `sudo -S`，不写入状态文件、审计日志或模型上下文；`execute_privileged` 结束后立即清空局部变量。
+- **人在回路**：每条命令都独立弹窗确认，显示完整命令、风险等级与原因；拒绝或超时即中止。
+- **凭证缓存可控**：sudo 自身的凭证缓存可让短时间内连续执行免于重复输密码（确认弹窗仍在）；`sudo_revoke` 调用 `sudo -k` 立即清除缓存。
+- **可追溯**：审计日志以 0600 权限追加，`flock` 加锁 + 原子替换，含执行 ID、命令、风险、退出码与耗时，但不含密码。
 
 ### 已知局限
 
-- 风险分级基于正则匹配，不是 shell 语义解析器；对 `sh -c '...'`、变量拼接等混淆写法可能无法识别真实意图。**最后一道安全边界始终是弹窗中展示的命令**。
-- 令牌校验属于流程约束而非强制拦截：插件返回的是执行指引文本，模型理论上可以绕过 `sudo_token_check`。若需强约束，应把执行入口也收进插件。
+- 风险分级基于正则匹配，不是 shell 语义解析器；对 `sh -c '...'`、变量拼接等混淆写法可能无法识别真实意图。**最后一道安全边界始终是确认弹窗中展示的命令**。
+- 命令通过 `sh -c` 执行，密码经 stdin 传给 `sudo -S`，因此命令的 stdin 为 EOF；极少见的需要交互式 stdin 的特权命令不适用。
 - 依赖 Linux 桌面 `zenity`，不适用于无图形界面或 macOS / Windows 环境。
+- 审计日志仅记录命令、退出码与耗时，不保存完整输出（输出可能含敏感信息）；需要输出时由 `sudo_exec` 直接返回给调用方。
 
 ## 开发
 
@@ -114,7 +113,7 @@ sudo: The "no new privileges" flag is set, which prevents sudo from running as r
 python3 -m py_compile server.py
 ```
 
-通过 stdio 发送 JSON-RPC 消息即可测试：
+通过 stdio 发送 JSON-RPC 消息即可测试工具注册与环境诊断：
 
 ```bash
 printf '%s\n' \

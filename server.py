@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """WorkBuddy sudo-authorizer MCP plugin.
 
-Provides authorization decisions, desktop confirmation, command-bound tokens
-and an audit trail for sudo-related commands. It never performs privilege
-escalation itself and never modifies system sudo configuration.
+Acts as a privileged execution gateway: confirmation, password entry,
+privileged execution and audit happen inside a single atomic MCP call, so
+authorization cannot be detached from execution. The password lives only in
+memory, is never written to disk or logs, and no system sudo configuration is
+modified.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ import json
 import os
 import re
 import secrets
-import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -36,8 +38,9 @@ STATE_DIR = Path(
 STATE_FILE = STATE_DIR / "state.json"
 AUDIT_FILE = STATE_DIR / "audit.jsonl"
 
-MAX_SESSION_MINUTES = 30
 MAX_POPUP_TIMEOUT = 600
+MAX_EXEC_TIMEOUT = 1800
+MAX_OUTPUT_CHARS = 6000
 
 HIGH_RISK_PATTERNS: list[tuple[str, str]] = [
     (r"(^|\s)rm\s+(-\w*\s+)*(-rf|-fr|--recursive\s+--force|--force\s+--recursive)\s+(/|/\*|\$HOME|~)(\s|$)", "递归强制删除根目录或家目录"),
@@ -219,12 +222,15 @@ def diagnose_environment() -> dict[str, Any]:
         info["sandbox_blocks_sudo"] = True
         info["conclusion"] = (
             "当前进程处于受限沙箱（no-new-privs 和/或 /etc/sudo.conf 属主非 root），"
-            "沙箱内直接执行 sudo 必然失败，与是否输入密码无关。"
-            "实际提权需要 WorkBuddy 通过 Bash 工具的 dangerouslyDisableSandbox=true 授权通道执行。"
+            "无法通过 sudo 提权；此时 sudo_exec 会失败并如实报错，不会伪造授权。"
         )
     else:
         info["sandbox_blocks_sudo"] = False
-        info["conclusion"] = "当前环境未检测到 no-new-privs 限制，sudo 可能可用（仍取决于 sudoers 与密码）。"
+        info["conclusion"] = (
+            "当前进程未受 no-new-privs 限制且 /etc/sudo.conf 属主为 root，"
+            "sudo_exec 可在插件进程内完成「确认 + 密码 + 执行 + 审计」闭环。"
+            f"免密缓存：{'可用' if info['sudo_nopasswd_ok'] else '需要密码（将弹出 zenity 密码框）'}。"
+        )
     return info
 
 
@@ -237,7 +243,7 @@ def shutil_which(name: str) -> str | None:
 
 
 def popup_confirm(command: str, reason: str, risk: str, reasons: list[str],
-                  session_minutes: int, timeout: int) -> tuple[str, str]:
+                  timeout: int) -> tuple[str, str]:
     """Return (decision, detail). decision in allow/deny/timeout/error."""
     zenity = shutil_which("zenity")
     display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
@@ -245,21 +251,20 @@ def popup_confirm(command: str, reason: str, risk: str, reasons: list[str],
         return "error", "未检测到 zenity 或图形显示环境（DISPLAY），无法弹出授权窗口。"
 
     risk_label = {"high": "高风险", "medium": "中风险", "low": "低风险"}.get(risk, risk)
-    duration = "仅本次命令有效" if session_minutes <= 0 else f"授权 {session_minutes} 分钟内有效"
     esc = html.escape
     text = (
-        f"<b>WorkBuddy 请求执行 sudo 命令</b>\n\n"
+        f"<b>WorkBuddy 请求以 root 权限执行命令</b>\n\n"
         f"命令：<b>{esc(command)}</b>\n"
         f"风险：<b>{esc(risk_label)}</b> — {esc('；'.join(reasons))}\n"
-        f"原因：{esc(reason or '未说明')}\n"
-        f"时效：{esc(duration)}\n\n"
-        f"点击「允许」仅表示同意授权；实际提权仍由 WorkBuddy 的授权通道完成。"
+        f"原因：{esc(reason or '未说明')}\n\n"
+        f"点「确认执行」后将要求输入 sudo 密码并由本插件直接执行该命令；"
+        f"命令与执行结果会记入审计日志，密码不会被保存。"
     )
     cmd = [
         zenity, "--question",
-        "--title=WorkBuddy sudo 授权",
+        "--title=WorkBuddy sudo 执行确认",
         f"--text={text}",
-        "--ok-label=允许执行",
+        "--ok-label=确认执行",
         "--cancel-label=拒绝",
         f"--timeout={timeout}",
     ]
@@ -269,37 +274,100 @@ def popup_confirm(command: str, reason: str, risk: str, reasons: list[str],
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5,
                               env={**os.environ, "DISPLAY": display})
     except subprocess.TimeoutExpired:
-        return "timeout", f"授权窗口等待超过 {timeout} 秒，已自动拒绝。"
+        return "timeout", f"确认窗口等待超过 {timeout} 秒，已自动拒绝。"
     except OSError as exc:
-        return "error", f"调用授权窗口失败：{exc}"
+        return "error", f"调用确认窗口失败：{exc}"
 
     if proc.returncode == 0:
-        return "allow", "用户在桌面弹窗中点击了「允许执行」。"
+        return "allow", "用户在桌面弹窗中点击了「确认执行」。"
     if proc.returncode == 5:
-        return "timeout", f"授权窗口等待超过 {timeout} 秒，已自动拒绝。"
+        return "timeout", f"确认窗口等待超过 {timeout} 秒，已自动拒绝。"
     return "deny", "用户在桌面弹窗中点击了「拒绝」或关闭了窗口。"
 
 
-def build_guidance(command: str, token: str, expires_at: float, env: dict[str, Any]) -> str:
-    remaining = max(0, int(expires_at - time.time()))
-    lines = [
-        f"授权已通过。令牌 `{token}` 仅绑定命令 `{canonical_command(command)}`，"
-        f"剩余有效期 {remaining} 秒。",
-        "",
-        "执行前建议调用 `sudo_token_check` 校验令牌与命令是否匹配。",
-        "",
-        "提权通道说明：",
+def prompt_password(timeout: int) -> tuple[str, str, str]:
+    """Return (decision, password, detail). Password stays in memory only."""
+    zenity = shutil_which("zenity")
+    display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+    if not zenity or not display:
+        return "error", "", "未检测到 zenity 或图形显示环境（DISPLAY），无法弹出密码框。"
+
+    cmd = [
+        zenity, "--password",
+        "--title=sudo 密码",
+        "--text=请输入当前用户的 sudo 密码以执行已确认的命令：",
+        f"--timeout={timeout}",
     ]
-    if env.get("sandbox_blocks_sudo"):
-        lines.append("- 当前沙箱设置了 no-new-privs（或 /etc/sudo.conf 属主非 root），沙箱内直接运行 sudo 会失败。")
-        lines.append("- 请由 WorkBuddy 使用 Bash 工具的 `dangerouslyDisableSandbox: true` 参数执行该命令，实际提权由 WorkBuddy 自身的授权确认完成。")
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout + 5,
+                              env={**os.environ, "DISPLAY": display})
+    except subprocess.TimeoutExpired:
+        return "timeout", "", f"密码框等待超过 {timeout} 秒，已取消执行。"
+    except OSError as exc:
+        return "error", "", f"调用密码框失败：{exc}"
+
+    if proc.returncode == 5:
+        return "timeout", "", f"密码框等待超过 {timeout} 秒，已取消执行。"
+    if proc.returncode != 0:
+        return "deny", "", "用户取消了密码输入，已取消执行。"
+    password = proc.stdout.rstrip("\r\n")
+    if not password:
+        return "deny", "", "密码为空，已取消执行。"
+    return "allow", password, "已通过桌面密码框获取密码（仅内存使用）。"
+
+
+def execute_privileged(command: str, password: str, timeout: int,
+                       use_cached: bool) -> dict[str, Any]:
+    """Run command via sudo -S (or sudo -n if cached), return sanitized result."""
+    if use_cached:
+        argv = ["sudo", "-n", "-p", "", "--", "sh", "-c", command]
+        stdin_data = None
     else:
-        lines.append("- 当前环境未检测到 no-new-privs 限制，可尝试常规执行 sudo 命令。")
-    lines.append("- 本插件只负责授权决策、命令绑定与审计，不修改系统 sudo 配置，也不保存密码。")
-    lines.append(f"- 建议命令：`sudo {canonical_command(command)}`（若已配置免密可用 `sudo -n ...`）。")
-    if env.get("run0_binary"):
-        lines.append(f"- 本机为 Arch Linux，也可使用 `run0 --pty {canonical_command(command)}` 交互式提权。")
-    return "\n".join(lines)
+        argv = ["sudo", "-S", "-p", "", "--", "sh", "-c", command]
+        stdin_data = (password + "\n").encode("utf-8")
+
+    started = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        try:
+            out_b, err_b = proc.communicate(input=stdin_data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
+            return {
+                "executed": False, "returncode": -1, "timed_out": True,
+                "stdout": "", "stderr": f"命令执行超过 {timeout} 秒，已强制终止。",
+                "elapsed": round(time.monotonic() - started, 2),
+            }
+        stdout = out_b.decode("utf-8", errors="replace") if out_b else ""
+        stderr = err_b.decode("utf-8", errors="replace") if err_b else ""
+        truncated = False
+        if len(stdout) > MAX_OUTPUT_CHARS:
+            stdout = stdout[:MAX_OUTPUT_CHARS] + "\n...[输出已截断]"
+            truncated = True
+        if len(stderr) > MAX_OUTPUT_CHARS:
+            stderr = stderr[:MAX_OUTPUT_CHARS] + "\n...[输出已截断]"
+            truncated = True
+        return {
+            "executed": True, "returncode": proc.returncode, "timed_out": False,
+            "stdout": stdout, "stderr": stderr, "truncated": truncated,
+            "elapsed": round(time.monotonic() - started, 2),
+        }
+    except OSError as exc:
+        return {
+            "executed": False, "returncode": -1, "timed_out": False,
+            "stdout": "", "stderr": f"启动 sudo 失败：{exc}",
+            "elapsed": round(time.monotonic() - started, 2),
+        }
 
 
 def tool_sudo_diagnose(args: dict[str, Any]) -> str:
@@ -320,7 +388,8 @@ def tool_sudo_diagnose(args: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n\n```json\n" + json.dumps(env, ensure_ascii=False, indent=2) + "\n```", False
 
 
-def tool_sudo_request(args: dict[str, Any]) -> tuple[str, bool]:
+def tool_sudo_exec(args: dict[str, Any]) -> tuple[str, bool]:
+    """Atomically confirm, obtain password, execute with sudo and audit."""
     command = str(args.get("command") or "").strip()
     if not command:
         return "错误：command 不能为空。", True
@@ -329,19 +398,17 @@ def tool_sudo_request(args: dict[str, Any]) -> tuple[str, bool]:
 
     reason = str(args.get("reason") or "").strip()[:500]
     try:
-        session_minutes = int(args.get("session_minutes", 0))
+        confirm_timeout = int(args.get("confirm_timeout", 120))
+        exec_timeout = int(args.get("exec_timeout", 300))
     except (TypeError, ValueError):
-        return "错误：session_minutes 必须是整数。", True
-    session_minutes = max(0, min(session_minutes, MAX_SESSION_MINUTES))
-    try:
-        timeout = int(args.get("timeout", 120))
-    except (TypeError, ValueError):
-        return "错误：timeout 必须是整数。", True
-    timeout = max(10, min(timeout, MAX_POPUP_TIMEOUT))
+        return "错误：confirm_timeout / exec_timeout 必须是整数。", True
+    confirm_timeout = max(10, min(confirm_timeout, MAX_POPUP_TIMEOUT))
+    exec_timeout = max(1, min(exec_timeout, MAX_EXEC_TIMEOUT))
+    force_password = bool(args.get("force_password", False))
 
     canonical = normalize_target_command(command)
     risk, reasons = analyze_risk(canonical)
-    decision, detail = popup_confirm(canonical, reason, risk, reasons, session_minutes, timeout)
+    decision, detail = popup_confirm(canonical, reason, risk, reasons, confirm_timeout)
 
     audit_base = {
         "event": decision,
@@ -350,84 +417,92 @@ def tool_sudo_request(args: dict[str, Any]) -> tuple[str, bool]:
         "reason": reason,
         "risk": risk,
         "risk_reasons": reasons,
-        "session_minutes": session_minutes,
         "detail": detail,
     }
     if decision != "allow":
         append_audit(audit_base)
-        return f"授权未通过（{decision}）：{detail}\n命令：{canonical}", False
+        return f"未执行（{decision}）：{detail}\n命令：{canonical}", False
 
-    token = secrets.token_urlsafe(18)
-    now = time.time()
-    expires_at = now + (session_minutes * 60 if session_minutes > 0 else 300)
-    state = prune_tokens(load_state())
-    state["tokens"].append({
-        "token": token,
-        "command": canonical,
-        "command_hash": command_hash(canonical),
-        "risk": risk,
-        "granted_at": now,
-        "expires_at": expires_at,
-        "single_use": session_minutes <= 0,
-        "reason": reason,
+    use_cached = False
+    if not force_password:
+        try:
+            cached = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=5)
+            use_cached = cached.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            use_cached = False
+
+    password = ""
+    if not use_cached:
+        p_decision, password, p_detail = prompt_password(confirm_timeout)
+        if p_decision != "allow":
+            append_audit({**audit_base, "event": f"password_{p_decision}", "detail": p_detail})
+            return f"未执行（密码阶段 {p_decision}）：{p_detail}\n命令：{canonical}", False
+
+    result = execute_privileged(canonical, password, exec_timeout, use_cached)
+    password = ""  # drop from local scope as soon as possible
+    exec_id = secrets.token_urlsafe(12)
+    append_audit({
+        **audit_base,
+        "event": "exec" if result["executed"] else "exec_failed",
+        "exec_id": exec_id,
+        "returncode": result["returncode"],
+        "timed_out": result["timed_out"],
+        "elapsed": result["elapsed"],
+        "used_cached_credential": use_cached,
+        "detail": detail,
     })
-    save_state(state)
-    append_audit({**audit_base, "token": token, "expires_at": expires_at})
 
-    env = diagnose_environment()
-    return build_guidance(canonical, token, expires_at, env), False
+    lines = [
+        f"执行记录 `{exec_id}` | 退出码 {result['returncode']} | 耗时 {result['elapsed']}s",
+        f"命令：`{canonical}`",
+        f"密码来源：{'sudo 凭证缓存（免密）' if use_cached else '桌面密码框（仅内存，未落盘）'}",
+    ]
+    if result["stdout"].strip():
+        lines.append("\n--- stdout ---\n" + result["stdout"].rstrip())
+    if result["stderr"].strip():
+        lines.append("\n--- stderr ---\n" + result["stderr"].rstrip())
+    if result["timed_out"]:
+        lines.append(f"\n注意：{result['stderr']}")
+    return "\n".join(lines), not result["executed"]
 
 
 def tool_sudo_token_check(args: dict[str, Any]) -> tuple[str, bool]:
-    token = str(args.get("token") or "").strip()
-    command = str(args.get("command") or "").strip()
-    if not token or not command:
-        return "错误：token 和 command 均为必填。", True
-
-    state = prune_tokens(load_state())
-    matched = next((t for t in state["tokens"] if t.get("token") == token), None)
-    if matched is None:
-        save_state(state)
-        return "校验失败：令牌不存在或已过期。", False
-    target = normalize_target_command(command)
-    if matched.get("command_hash") != command_hash(target):
-        return (
-            "校验失败：令牌与当前命令不匹配。\n"
-            f"令牌绑定命令：{matched.get('command')}\n"
-            f"待执行命令：{target}"
-        ), False
-    save_state(state)
-    remaining = max(0, int(matched["expires_at"] - time.time()))
-    return f"校验通过：令牌有效且与该命令匹配，剩余 {remaining} 秒。\n绑定命令：{matched.get('command')}", False
+    """Legacy helper kept for compatibility; new flow uses sudo_exec directly."""
+    return (
+        "该工具已废弃：授权与执行现由 sudo_exec 在一次原子调用内完成，"
+        "不再签发可被绕过的独立令牌。请直接调用 sudo_exec。"
+    ), False
 
 
 def tool_sudo_session_status(args: dict[str, Any]) -> tuple[str, bool]:
-    state = prune_tokens(load_state())
-    save_state(state)
-    tokens = state["tokens"]
-    if not tokens:
-        return "当前没有有效的 sudo 授权令牌。", False
-    lines = [f"当前有效授权 {len(tokens)} 条："]
-    for t in tokens:
-        remaining = max(0, int(t["expires_at"] - time.time()))
-        lines.append(f"- [{t['risk']}] 剩余 {remaining}s | {t['command']} | token={t['token']}")
+    try:
+        cached = subprocess.run(["sudo", "-n", "true"], capture_output=True, timeout=5)
+        cache_ok = cached.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        cache_ok = False
+    lines = [
+        f"sudo 凭证缓存：{'有效（下次 sudo_exec 可直接执行，无需再输密码）' if cache_ok else '无效或已过期（下次 sudo_exec 将弹出密码框）'}",
+        "授权模式：原子执行（每次 sudo_exec 独立弹窗确认，无长期令牌）",
+    ]
     return "\n".join(lines), False
 
 
 def tool_sudo_revoke(args: dict[str, Any]) -> tuple[str, bool]:
-    token = str(args.get("token") or "").strip()
+    """Invalidate sudo credential cache (sudo -k) and clear any legacy tokens."""
     state = prune_tokens(load_state())
-    before = len(state["tokens"])
-    if token:
-        state["tokens"] = [t for t in state["tokens"] if t.get("token") != token]
-        target = token
-    else:
-        state["tokens"] = []
-        target = "ALL"
-    revoked = before - len(state["tokens"])
+    legacy = len(state["tokens"])
+    state["tokens"] = []
     save_state(state)
-    append_audit({"event": "revoke", "target": target, "revoked_count": revoked})
-    return f"已撤销 {revoked} 条授权令牌（范围：{target}）。", False
+    try:
+        subprocess.run(["sudo", "-k"], capture_output=True, timeout=5)
+        cache_cleared = True
+    except (OSError, subprocess.SubprocessError):
+        cache_cleared = False
+    append_audit({"event": "revoke", "legacy_tokens_cleared": legacy, "sudo_cache_cleared": cache_cleared})
+    return (
+        f"已撤销：sudo 凭证缓存 {'已清除' if cache_cleared else '清除失败'}；"
+        f"遗留令牌 {legacy} 条已清理。下一次 sudo_exec 将重新要求确认与密码。"
+    ), False
 
 
 def tool_sudo_audit(args: dict[str, Any]) -> tuple[str, bool]:
@@ -451,19 +526,20 @@ def tool_sudo_audit(args: dict[str, Any]) -> tuple[str, bool]:
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "sudo_diagnose",
-        "description": "诊断当前 WorkBuddy 环境的 sudo 与沙箱限制（no-new-privs、sudo.conf 属主、免密状态、桌面弹窗可用性），并给出提权通道建议。当需要执行 sudo 命令或授权失败时先调用此工具。",
+        "description": "诊断当前环境的 sudo 与沙箱限制（no-new-privs、sudo.conf 属主、凭证缓存、桌面弹窗可用性），判断 sudo_exec 是否可用。执行 sudo 命令前建议先调用。",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
-        "name": "sudo_request",
-        "description": "针对一条具体的 sudo 命令请求用户授权：先进行风险分级，再弹出桌面确认窗口，用户点「允许」后返回与命令绑定的短期令牌及提权通道指引。拒绝或超时则中止。本工具不直接执行命令、不保存密码、不修改系统配置。",
+        "name": "sudo_exec",
+        "description": "以 root 权限执行一条命令的原子入口：风险分级 → 桌面弹窗确认 → 输入 sudo 密码（或复用凭证缓存）→ 直接执行 → 返回 stdout/stderr/退出码并写审计。确认、取密码与执行在同一进程内完成，无法绕过；密码仅内存使用、不落盘、不写入日志。用户拒绝或超时则中止。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "command": {"type": "string", "description": "需要 sudo 执行的完整命令（不含 sudo 前缀也可，会自动规范化）"},
+                "command": {"type": "string", "description": "需要以 root 执行的完整命令（含管道/重定向等 shell 语法均可，不需要 sudo 前缀）"},
                 "reason": {"type": "string", "description": "向用户说明为何需要执行该命令"},
-                "session_minutes": {"type": "integer", "description": "授权有效分钟数，0 表示仅本次（默认 0，上限 30）", "minimum": 0, "maximum": 30},
-                "timeout": {"type": "integer", "description": "弹窗等待秒数，超时自动拒绝（默认 120）", "minimum": 10, "maximum": 600},
+                "force_password": {"type": "boolean", "description": "为 true 时忽略 sudo 凭证缓存，强制弹密码框（默认 false）"},
+                "confirm_timeout": {"type": "integer", "description": "确认/密码弹窗等待秒数，超时自动拒绝（默认 120）", "minimum": 10, "maximum": 600},
+                "exec_timeout": {"type": "integer", "description": "命令执行超时秒数，超时强杀进程组（默认 300，上限 1800）", "minimum": 1, "maximum": 1800},
             },
             "required": ["command"],
             "additionalProperties": False,
@@ -471,34 +547,29 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "sudo_token_check",
-        "description": "在执行前校验授权令牌是否存在、未过期，且与待执行命令完全一致，防止授权被复用到其他命令。",
+        "description": "已废弃：授权与执行现由 sudo_exec 原子完成，不再签发独立令牌。保留仅为兼容旧调用。",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "token": {"type": "string", "description": "sudo_request 返回的授权令牌"},
-                "command": {"type": "string", "description": "即将实际执行的命令"},
+                "token": {"type": "string"},
+                "command": {"type": "string"},
             },
-            "required": ["token", "command"],
             "additionalProperties": False,
         },
     },
     {
         "name": "sudo_session_status",
-        "description": "查看当前仍然有效的 sudo 授权令牌及其绑定命令、风险等级和剩余有效期。",
+        "description": "查看当前 sudo 凭证缓存是否有效，以及授权模式说明。",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "sudo_revoke",
-        "description": "撤销授权令牌。提供 token 时仅撤销该条，不提供则撤销全部；用于任务结束或用户要求收权时。",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"token": {"type": "string", "description": "可选，指定要撤销的令牌"}},
-            "additionalProperties": False,
-        },
+        "description": "撤销提权状态：执行 sudo -k 清除凭证缓存并清理遗留令牌。任务结束或用户要求收权时调用，下一次 sudo_exec 将重新要求确认与密码。",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     },
     {
         "name": "sudo_audit",
-        "description": "查看授权审计日志（含允许、拒绝、超时、撤销事件），便于追溯哪些 sudo 命令被批准过。",
+        "description": "查看执行与授权审计日志（含确认、拒绝、超时、密码取消、执行结果、退出码、撤销事件），不记录密码。",
         "inputSchema": {
             "type": "object",
             "properties": {"limit": {"type": "integer", "description": "返回条数，默认 20，上限 200", "minimum": 1, "maximum": 200}},
@@ -509,7 +580,7 @@ TOOLS: list[dict[str, Any]] = [
 
 TOOL_IMPL = {
     "sudo_diagnose": tool_sudo_diagnose,
-    "sudo_request": tool_sudo_request,
+    "sudo_exec": tool_sudo_exec,
     "sudo_token_check": tool_sudo_token_check,
     "sudo_session_status": tool_sudo_session_status,
     "sudo_revoke": tool_sudo_revoke,
